@@ -119,6 +119,103 @@ Other interceptors add:
 - Login/passport flows live under `mobile.auth.alfabank.ru/passport` and `private.auth.alfabank.ru/passport` (OpenID / ESIA redirect endpoints are in the dex strings).
 - Sensitive operations are additionally protected by device-bound secrets (`AUTH-DEVICE-SECRET`) and passcode encryption (`AUTH-PASSCODE-ENC`), and by app-side request signing.
 
+### 4.3 Sign-in workflow
+
+Credential entry is server-rendered: the app opens the passport OpenID page in a WebView, so the APK contains the OpenID plumbing rather than password/SMS API calls. Reconstructed from `ru/cbdc/mk3.java`, `b4.java`, `xpv.java`, `ns2.java`, `v8s.java`, `mnv.java` and the activities below. The native auth module is marked deprecated ("Мораторий на доработки"); newer entry points are `RegistrationActivity` / `SignUpByPhoneActivity`.
+
+**Entry routing** (`cy2.b()`, `ru/cbdc/cy2.java`):
+
+| Condition | Destination |
+|---|---|
+| No `SENSE` access token in token storage | sign-in entry: `SignUpByPhoneActivity`, or `RegistrationActivity` when the registration feature toggle is on |
+| Token present, passcode not set | re-authentication (`AuthenticationActivity`) |
+| Token and passcode present | `DailyLoginActivity` (PIN / biometrics) |
+
+`AuthenticationActivity` (`ru/alfabank/mobile/android/authentication/presentation/activity/AuthenticationActivity.java`) dispatches on `EXTRA_TYPE`:
+
+| `EXTRA_TYPE` | Controller | Flow |
+|---|---|---|
+| `EXTRA_AUTHORIZATION` | `wx2` -> `ey2` (`mk3`) | normal sign-in |
+| `EXTRA_AUTHORIZATION_FOR_RESULT` | `sx2` -> `vx2` (`mk3`) | re-authentication returning a result |
+| `EXTRA_QUICK_AUTH` | `sru` -> `tru` (`mk3`) | quick login by card id (`EXTRA_CARD_ID`, `EXTRA_DEFAULT_PIN`) |
+| `EXTRA_MIGRATION` | `olo` -> `rlo` (`mk3`) | login migration (`EXTRA_LOGIN`) |
+| `EXTRA_REGISTRATION` | `qpv` -> `xpv` (`b4`) | registration / sign-up |
+
+**OpenID sign-in (passport WebView)**
+
+1. `GET .well-known/openid-configuration` (`tp10`) or `GET openid/.well-known/openid-configuration` (`zv2`) returns `OpenidConfigurationDto` with `authorization_endpoint`, `registration_endpoint`, `afp_endpoint`.
+2. `mk3.c()` builds `<authorization_endpoint>?client_id=mobile-app&scope=openid%20mobile-bank&response_type=CODE&username=<login>[&idpl=<cardId>]`; `hy2.a()` appends the `device_*` parameters (`device_id`, `device_uuid`, `device_model`, `device_os_version`, `device_app_version`, `device_timezone`, ...) and `q5b.c()` appends `theme=light|dark`.
+3. The page runs on `https://mobile.auth.alfabank.ru/passport` and `https://private.auth.alfabank.ru/passport` (`j9s`); passport cookies `access_token`, `cross_auth_token`, `passport-session` are saved from and restored into the WebView cookie store by `v8s`, so every web feature shares the passport session.
+4. Password, SMS/OTP and other passport challenges happen on the server-rendered page, not in native code.
+
+**Redirect and session establishment**
+
+1. `b4.C(uri)` detects a redirect containing `access_token` and `refresh_token`, reads optional `username` / `idpl` parameters and builds `yd20(accessToken, refreshToken, username, cardId)`.
+2. `mk3.k()` stores them for relaying party `SENSE` via `ud20` (`ACCESS_TOKEN_SENSE`, `REFRESH_TOKEN_SENSE`, `EXPIRES_IN_SENSE`).
+3. `ns2.b(login, deviceId)` then establishes the app session: `POST /mobile/gateway/login?token=` (`lnm`) on the new path, or the legacy JMB `Authorization: Login` request (`dmm`, `LoginType.PASSWORD` or `LoginType.TOKEN`).
+
+**Refresh and cross-auth**
+
+- The `mnv` interceptor adds `Authorization: Bearer <SENSE token>` and on HTTP **419** refreshes, retries and saves the new tokens.
+- The refresh URL depends on the relaying party (`s370.a()`): `openid/token` for `SENSE` (built at runtime, so it has no catalog row), `openid/refresh_token` for the OpenID parties, `gateway/refresh_token` for `OUT_APP`, `STATEMENT`, `CHAT_API` and `SUPPORT_CALL`. `nv2` executes it through `xv2` (`gateway/crossauth`).
+- `POST gateway/refresh_token` is also called directly with a JSON `RefreshTokenRequest` body (`mnv.d()`).
+
+**Other sign-in paths**
+
+| Flow | Evidence |
+|---|---|
+| QR sign-in: `QrAuthConfirmationActivity` -> `POST qr` with form field `qr_token` on `https://private.auth.alfabank.ru/` | `iou`, `mlt`, `ru/alfabank/mobile/android/qrauth/presentation/activity/QrAuthConfirmationActivity.java` |
+| Registration: phone -> `GET v1/introduction/client-types`, `GET v1/introduction/phone-number`, then `registration_endpoint?client_id=mobile-app&scope=openid%20mobile-bank[&phone=...][&design_variant=...]` | `lyy`, `xpv.c()`, `o6a` |
+| ESIA / Gosuslugi: `<esiaUrl>aas/delegate?client_id=...&client_secret=...&redirect_uri=...&scope=openid&response_type=code&state=...&timestamp=...` | `ua0`, `z270`, `com.esiasdk.android.EsiaAuthActivity` |
+
+### 4.4 Passport WebView API
+
+The sign-in page is a separate web SPA served by the passport host - it is not part of the APK. The API below was recovered from the public OIDC discovery document and the page's published JS bundle (with its source map), so it documents what the WebView talks to, not APK code.
+
+**OIDC metadata** - `GET https://mobile.auth.alfabank.ru/passport/openid/.well-known/openid-configuration` (public, no auth):
+
+| Role | Value |
+|---|---|
+| `issuer` | `auth.alfabank.ru` |
+| `authorization_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/registration` |
+| `registration_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/authorize` |
+| `token_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/token` |
+| `userinfo_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/user_info` |
+| `jwks_uri` | `https://mobile.auth.alfabank.ru/passport/openid-blue/certs` |
+| `end_session_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/end_session` |
+| `check_session_iframe` | `https://mobile.auth.alfabank.ru/passport/openid-blue/check_session` |
+| `afp_endpoint` | `https://mobile.auth.alfabank.ru/passport/openid-blue/register` |
+| master cross-auth | `https://alfa-mobile.alfabank.ru/ALFAJMB/openid/crossauth` |
+| `scopes_supported` | `openid`, `profile` |
+| `response_types_supported` | `code`, `id_token`, `code id_token`, `token id_token` |
+
+The login URL chain: `openid-blue/registration?client_id=mobile-app&scope=openid%20mobile-bank&response_type=CODE` -> 302 -> `openid-blue/authorize?...&acr_values=login:sms` -> `/passport/cerberus-mini-blue/dashboard-blue/login?is_webview=true&non_authorized_user=true`.
+
+**Sign-in SPA API** - base `https://mobile.auth.alfabank.ru/passport/cerberus-mini/dashboard` (`contextRoot` from the page). Every call is `POST` with a JSON body. Headers: `X-CSRF-Token` (from the `alfa-csrf` cookie), `X-Request-ID` (uuid), `trace-id`, `x-platform` (`pwa` or `null`).
+
+| Path | Purpose | Body |
+|---|---|---|
+| `/api/oid/authorize` | login + password | `username`, `password`, `queryRedirectParams` |
+| `/api/oid/reference` | request SMS reference | `browser_id`, `queryRedirectParams`, `previousMultiFactorResponseParams`, `isPush`, `type`, `captchaToken`, `code` |
+| `/api/oid/finishCustomerRegistration` | submit SMS code | `queryRedirectParams`, `previousMultiFactorResponseParams`, `isPush`, `type`, fingerprint fields, `browser_id`, `new_browser_secret_enc`, `browser_secret_date`, `code` |
+| `/api/getTempPasswordAlbo` | temporary password by SMS | `login` |
+| `/api/oid/initialize` | flow init (`akey`, `biometry`, `passcode`, `registration`) | - |
+| `/api/oid/AKeyAuthorization`, `/api/oid/AKeyDeeplink` | Alfa Key factor | - |
+| `/api/oid/passcodeAuthorization` | in-app passcode factor | - |
+| `/api/biometry` | biometrics factor | - |
+| `/api/pincodeActivate`, `/api/pincodeAuthorization`, `/api/pincodeFinishAuthorization` | PIN code factor | - |
+| `/api/webauthnRegistration`, `/api/webauthnRegChallenge`, `/api/webauthnAuthorization`, `/api/webauthnChallenge` | WebAuthn factor | - |
+| `/api/oid/QRAuthorization` | QR login factor | - |
+| `/api/JWTAuthorization` | JWT login | - |
+| `/api/tempPasswordAuthorization` | temporary-password login | - |
+| `/api/oid/registerCustomer`, `/api/oid/phoneRegistrationCustomer` | registration | - |
+| `/api/fastRegistration`, `/api/fullNameRegistration`, `/api/update`, `/api/retail-update-password-service/update` | registration steps | - |
+| `/api/getAlternativeLogin`, `/api/alternativeLogin/isFree`, `/api/getLimitsClick`, `/api/getPasswordType` | login helpers | - |
+| `/api/saveBrowserSecrets` | persist device-bound browser secret | - |
+| `/api/scanner-activator/activate` | card scanner activation | `code` |
+| `/api/logger/logClientMessage`, `/api/logError` | client logging | - |
+| `/healthmonitor`, `/ws` | health check, websocket | - |
+
 ## 5. Endpoint catalog
 
 Grouped by feature module (Kotlin `@Metadata` module name), then by interface. Every row is one annotated method.
@@ -127,7 +224,7 @@ Grouped by feature module (Kotlin `@Metadata` module name), then by interface. E
 
 - **Verb** - HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
 - **Path** - annotation value; `{name}` are `@Path` placeholders; *(dynamic URL)* means the URL is passed as an `@Url` parameter.
-- **Params / body / headers** - `path:`, `query:`, `query-map:`, `header:`, `body:`, `part:`; `Type?` is nullable; `[multipart]`, `[streaming]`, `[form-urlencoded]` are method-level flags; `hdr:` lines are static `@Headers`.
+- **Params / body / headers** - `path:`, `query:`, `query-map:`, `header:`, `field:`, `body:`, `part:`; `Type?` is nullable; `[multipart]`, `[streaming]`, `[form-urlencoded]` are method-level flags; `hdr:` lines are static `@Headers`.
 - **Response** - element type of `Single`/`Observable`/`Call`/`Response`, or the `Continuation<? super T>` type for `suspend` functions.
 
 Quick stats:
@@ -297,7 +394,7 @@ Quick stats:
 | [`digital_ruble_wallet_closing`](#5161-digital_ruble_wallet_closing) | 5 | 2 |
 | [`digital_ruble_wallet_unblocking`](#5162-digital_ruble_wallet_unblocking) | 2 | 1 |
 | [`digital_ticket`](#5163-digital_ticket) | 4 | 1 |
-| [`document_signing`](#5164-document_signing) | 5 | 1 |
+| [`document_2ing`](#5164-document_signing) | 5 | 1 |
 | [`documents_state_services`](#5165-documents_state_services) | 1 | 1 |
 | [`downloading_longread`](#5166-downloading_longread) | 2 | 1 |
 | [`dynamic_fields_bottom_sheet`](#5167-dynamic_fields_bottom_sheet) | 1 | 1 |
@@ -4972,7 +5069,7 @@ Quick stats:
 
 | Verb | Path | Params / body / headers | Response |
 |---|---|---|---|
-| POST | `qr` | - | `ct8` |
+| POST | `qr` | field: `qr_token` (`String`)<br>[form-urlencoded] | `ct8` |
 
 ### 5.267 `qr_card` (1 endpoint)
 
@@ -33117,6 +33214,8 @@ R8 renamed Retrofit's annotation classes. The mapping below was reconstructed fr
 | `@c900` | `@Streaming` | no members; on methods returning `ResponseBody` |
 | `@i240` | `@Url` | no members; `String` parameter with `@POST` without a path |
 | `@xj10` | custom (progress)`@Part` | second multipart parameter carrying a progress flow (`t9y`) |
+| `@ryf` | `@Field` | `value()` + `encoded()` on the `qr_token` parameter of `POST qr`; `@Path` and `@Query` are already `@xcs` and `@tqu` |
+| `@nvg` | `@FormUrlEncoded` | no members; on `POST qr` together with the `@Field` parameter |
 
 Not Retrofit: `@qvf` (enabled-by-default flag), `@egf` (serializer on/off), `@f2f`, `@j3r` (lifecycle `ON_START`/`ON_STOP`), `@hkp` in non-HTTP contexts, etc.
 
@@ -33126,4 +33225,5 @@ Not Retrofit: `@qvf` (enabled-by-default flag), `@egf` (serializer on/off), `@f2
 - Obfuscated class names (`ru.cbdc.*`) are stable only for this build; readable DTO package names and field `@SerialName`s are more reliable identifiers.
 - Some endpoints are generic SDUI/BDUI proxy calls where the real path is a runtime parameter (`@Url`) - they are marked *(dynamic URL)*.
 - All information here targets interoperability and analysis; authentication tokens, signing keys and device secrets are described by their role only, not reproduced.
+- Section 4.4 documents the passport web SPA, which is not part of the APK - it was recovered from public web assets (OIDC metadata, JS bundle and source map) and can change independently of the app.
 
