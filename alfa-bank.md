@@ -12,7 +12,7 @@ Static analysis of the Alfa-Bank Android APK: HTTP API hosts, global headers, au
 | Interfaces | 512 Retrofit/Kotlin service interfaces |
 | Feature modules | 319 (from Kotlin `@Metadata` module names) |
 | DTO schemas | 2491 request/response models with fields (2585 types resolved) |
-| Tooling | `jadx` 1.5.1 decompilation, regex/JSON parsing scripts |
+| Tooling | `jadx` 1.5.1 decompilation, regex/JSON parsing scripts; `mitmproxy` 12.3.1 + nixpkgs Firefox/Chromium for real-browser HAR capture; pure Node.js VM shim for the Group-IB FACCT challenge (`test/alfa/`) |
 
 > Paths are listed exactly as written in the `@GET`/`@POST`/... annotations. They are relative to the base URL of the Retrofit instance that serves the interface - see [Hosts and base URLs](#3-hosts-and-base-urls). Placeholders such as `{accountId}` are path parameters.
 
@@ -62,6 +62,11 @@ These base URLs appear as constants in the code (the main Retrofit builders use 
 | `https://alfa-mobile.alfabank.ru/ALFAJMB/` | JMB protocol host (`jmb-protocol-version` / `jmb-protocol-service` headers) | `as3.java` |
 | `https://mobile.auth.alfabank.ru/passport` | Authentication / passport (mobile) | `eb.java` domain suffix `/.auth.alfabank.ru`, strings |
 | `https://private.auth.alfabank.ru/passport` | Authentication / passport (private) | strings, `eb.java` |
+| `https://private.auth.alfabank.ru/passport/cerberus-mini/dashboard` | Passport sign-in SPA API (`/api/oid/*`, `/api/logger/*`, `/api/client-timings`) - `newclick-web` web cabinet and mobile-app OIDC | real-browser HAR (`session.har`), `mobile.js` bundle |
+| `https://web.alfabank.ru/mobile/s3/static/fhp-ak/FHP-AK.js` | Group-IB FACCT anti-bot JS (`window.gib`, `window.fp`) loaded by passport pages and the `x-gib-pass: false` interstitial | login page HTML, HAR |
+| `https://groupib-ac.alfaonline.org/group-ib` | Group-IB FACCT telemetry backend (`GET /group-ib/idw-alfabank-retail`, `POST /group-ib?u=...&cfidsw-alfabank-retail=...`); issues `gsscw-alfabank-retail` | HAR, `FHP-AK.js` |
+| `https://ru.id.f6.security/id.html` | FACCT cookie-sync iframe (`gcfids` cookie, `postMessage({action:"gcfids",...})`) | HAR, login page `fhpGafUrl` |
+| `https://web.alfabank.ru/openid/authorize/newclick-web` | OIDC code redemption for the web cabinet; sets `SUCAO`, `GW_SESSION_AO` and redirects to `/dashboard` | HAR (`finishCustomerRegistration.redirectUrl`) |
 | `https://digital-ruble.alfabank.ru/mobile/api/` | Digital ruble (CBDC) API | `v2d.java` |
 | `https://online.alfabank.ru/retail-money-box-api/` | Money-box API (relaying party `MONEY_BOX`) | `jno.java`, `rrv.java` |
 | `https://spp.alfabank.ru/SVS/api/` | SVS API | `k3a.java` |
@@ -110,6 +115,9 @@ Other interceptors add:
 | `Cookie` | WebView / passport session cookies |
 | `applicationId: android-demo`, `PreservedHost: mobile-public` | Demo mode rewrite to the public demo API |
 | `jmb-protocol-version`, `jmb-protocol-service` | JMB protocol (`as3.java`) |
+| `X-GIB-GSSCw-alfabank-retail`, `X-GIB-FGSSCw-alfabank-retail` | Added by `FHP-AK.js` to `/api/oid/*` POSTs from the value of `gsscw-alfabank-retail` and the derived 40-hex `fgsscw-alfabank-retail` (`c9`/`ca`/`cb` in `FHP-AK.js`) |
+| `X-CSRF-Token` | Passport SPA sends `getCookie('alfa-csrf')`; in the real browser this cookie is absent, so the header is empty (`''`) or the literal `undefined` |
+| `X-FHP-Location` | Response header from the passport API telling the SPA to redirect to the anti-bot challenge (`shared__store__base-query__index.ts`) |
 
 ### 4.2 Authentication model
 
@@ -118,6 +126,13 @@ Other interceptors add:
 - On HTTP **419** (session expired) an interceptor refreshes the token and retries; if the refresh fails the stored tokens are cleared.
 - Login/passport flows live under `mobile.auth.alfabank.ru/passport` and `private.auth.alfabank.ru/passport` (OpenID / ESIA redirect endpoints are in the dex strings).
 - Sensitive operations are additionally protected by device-bound secrets (`AUTH-DEVICE-SECRET`) and passcode encryption (`AUTH-PASSCODE-ENC`), and by app-side request signing.
+
+**Passport / web-sign-in cookie model** (verified in the 1007-entry real-browser HAR):
+
+- `browserId` is **server-issued** on a successful `POST /passport/cerberus-mini/dashboard/api/oid/finishCustomerRegistration` as `Set-Cookie: browserId=<24 lowercase hex>; Max-Age=31536000; Secure; SameSite=Strict; Path=/`. It is a stable browser/device identifier, not a credential. The same request sends `"browser_id": ""`, so no pre-existing `browserId` is required to sign in.
+- `alfa-csrf` is **never set by the server**: zero `Set-Cookie: alfa-csrf` in the HAR, in `traffic2.har`, or in the Firefox profile cookie DB. The SPA only reads it with `getCookie('alfa-csrf')` and sends an empty `X-CSRF-Token` (22 real requests). It is a dead/optional double-submit cookie; automation may synthesize a random value or omit it entirely.
+- Access to `/api/oid/*` is gated by the **Group-IB FACCT** edge: without valid GIB state the endpoint returns `x-gib-pass: false` and an HTML interstitial loading `FHP-AK.js` instead of JSON. The two mandatory cookies are `gsscw-alfabank-retail` (300-char base64, issued by `groupib-ac.alfaonline.org/group-ib`) and `fgsscw-alfabank-retail` (40 hex chars = 3-char random salt + SHA-1-like hash derived from `gssc` inside `FHP-AK.js`'s `cb()`); `cfidsweb-alfabank` and `cfidsw-alfabank-retail` (164-char base64 `cfids`) bootstrap the exchange.
+- Successful passport completion also sets `access_token`, `cross_auth_token` (327-char JWTs, path `/passport`) and `passport-session=true` (`.alfabank.ru`); redeeming `redirectUrl` at `web.alfabank.ru/openid/authorize/newclick-web` sets `SUCAO` and `GW_SESSION_AO` for the web cabinet. By role: passport session / relaying-party token / web-cabinet session respectively; no values are reproduced here.
 
 ### 4.3 Sign-in workflow
 
@@ -215,6 +230,59 @@ The login URL chain: `openid-blue/registration?client_id=mobile-app&scope=openid
 | `/api/scanner-activator/activate` | card scanner activation | `code` |
 | `/api/logger/logClientMessage`, `/api/logError` | client logging | - |
 | `/healthmonitor`, `/ws` | health check, websocket | - |
+
+**Real-browser sign-in sequence (HAR-verified)** - captured with `mitmproxy` 12.3.1 from a real Firefox/Chromium login (`test/traffic2.har` and a 1007-entry `session.har`). The working relaying party for the sign-in SPA is `client_id=newclick-web` on `https://private.auth.alfabank.ru` (the `mobile-app` OIDC client with these `queryRedirectParams` returns HTTP 500 `DCA0100` on `registerCustomer`/`phoneRegistrationCustomer`/`authorize`):
+
+```json
+{"response_type":"code","client_id":"newclick-web","scope":"openid newclick-web",
+ "redirect_uri":"https://web.alfabank.ru/openid/authorize/newclick-web?redirect_to=https___web.alfabank.ru/",
+ "acr_values":"card_account:sms","non_authorized_user":"true"}
+```
+
+| # | Request | Key body fields / result |
+|---|---|---|
+| 1 | `GET /passport/cerberus-mini/dashboard/cross_auth?...` -> `phone_auth?...` | Sets GIB cookies via `FHP-AK.js`; `x-gib-pass: true` |
+| 2 | `POST /api/oid/registerCustomer` | `phone`, `card` (16 digits), `type: "CARD"`, `queryRedirectParams` -> `200 {"redirectUrl": ..., "params": {"mfa_token": ..., "acr_values": "card:sms", "reason": "sign_in_by_card", ...}, "captchaNeeded": false}` |
+| 3 | `POST /api/oid/reference` | `browser_id: ""`, `queryRedirectParams`, `previousMultiFactorResponseParams` (params from step 2), `isPush: true`, `type: "CARD"`, `captchaToken: ""`, `code: ""` -> `200 {"reference": {"reference": "...", "masked_phone": "..."}}` (SMS sent). Merge `response.reference` into `previousMultiFactorResponseParams` (it is **not** under `params`). |
+| 4 | `POST /api/oid/finishCustomerRegistration` | `queryRedirectParams`, `previousMultiFactorResponseParams` (incl. `reference`, `masked_phone`), `isPush: false`, `type: "CARD"`, `fingerprint: {"canvas_fingerprint_v1": "<40 hex>", "webgl_fingerprint_v1": "<40 hex>"}`, `browser_id: ""`, `new_browser_secret_enc` (base64 RSA PKCS#1 v1.5 of a random secret under `browserSecretPublicKey` from the login page), `browser_secret_date: null`, `code: "<4 digits>"` -> `200`, **`Set-Cookie: browserId=<24 hex>; Max-Age=31536000; Secure; SameSite=Strict; Path=/`** plus `access_token`, `cross_auth_token`, `passport-session`, `redirectUrl`, `params.code` |
+| 5 | `GET <redirectUrl>` (`web.alfabank.ru/openid/authorize/newclick-web?...&code=...`) | `302`, sets `SUCAO`, `GW_SESSION_AO`; lands on `/dashboard` |
+
+A wrong SMS code on step 4 returns `HTTP 500` with `errors[0].id = ERRCUR1026` ("Пароль введён неверно"). Headers on every `/api/oid/*` POST are `X-CSRF-Token: ''`, `X-Request-ID` (uuid), `trace-id` (stable across the flow), `x-platform: null`, `Content-Type: application/json`, `Origin`/`Referer` pointing at `private.auth.alfabank.ru`, and the two `X-GIB-*` headers listed in section 4.1.
+
+**Getting `browserId` and `alfa-csrf` without Selenium / browser automation.** The HAR plus the Firefox cookie DB (zero rows for either name across all `alfabank` hosts) show that `alfa-csrf` is never issued, while `browserId` is issued only after step 4 succeeds; neither is needed as an input to sign in. The actual obstacle for a plain HTTP client is the Group-IB FACCT challenge (`x-gib-pass: false`). It can be solved with pure HTTP and a JavaScript interpreter, with no Selenium/Playwright/Chromium:
+
+1. Fetch `https://alfa-mobile.alfabank.ru/mobile/s3/static/fhp-ak/FHP-AK.js` over HTTPS with a CA bundle containing the Russian Trusted Root CA (`/tmp/opencode/combined-ca.pem`).
+2. Execute the script inside a Node.js `vm` context with a minimal DOM/XHR/cookie-jar shim (`window`, `document`, `navigator`, `localStorage`, `XMLHttpRequest`, canvas/WebGL stubs); call `window.gib.init({cid: 'w-alfabank-retail', backUrl: '//groupib-ac.alfaonline.org/group-ib', sharedCookieName: 'web-alfabank', silentAlive: false, forceFirstAlive: true, attributesStorage: window.gib.STORAGE_ATTRIBUTES_ONLY_LOCAL_STORAGE})`, then `window.gib.setAuthStatus(window.gib.IS_GUEST)`, and wait for `window.gib.events.onDataRequest`.
+3. The shim's XHR handles `GET /group-ib/idw-alfabank-retail` and the encrypted `POST /group-ib?u=...&cfidsw-alfabank-retail=...`, producing fresh `gsscw-alfabank-retail`, `fgsscw-alfabank-retail`, `cfidsweb-alfabank` and `cfidsw-alfabank-retail` cookies and setting `x-gib-pass: true` on passport requests.
+4. Add a locally generated `browserId` (`crypto.randomUUID()`) and `alfa-csrf` (`randomBytes(16).toString('hex')`) to the jar when a caller requires those names; or omit them (empty `X-CSRF-Token` and `browser_id: ""` work, as in the real browser). The genuine 24-hex `browserId` can be harvested from step 4's `Set-Cookie` once the SMS code is supplied.
+
+Runnable scripts live in `test/alfa/` (git-ignored with `test/`):
+
+| Script | Purpose |
+|---|---|
+| `test/alfa/alfa-no-browser.mjs` | Step 1-4: solves FHP-AK.js in a Node VM and writes a Netscape cookie jar (`gib-cookies.txt`) |
+| `test/alfa/verify-auto.py` | Verifies the jar gives `x-gib-pass=true` on the login page and `/api/oid/phoneRegistrationCustomer` |
+| `test/alfa/alfa-card-login.py` | Reproduces steps 2-5 with phone + card + SMS, printing whether the server issued `browserId` |
+| `test/alfa/alfa-web-probe.py` | Password login probe via `POST /api/oid/authorize` (`newclick-web`, `acr_values: "username"`) |
+| `test/alfa/start-har-browser.sh`, `har-live.py`, `har-status.sh` | Interactive capture helper: nixpkgs Chromium/Firefox + mitmproxy writing HAR incrementally |
+
+Example verification output (dummy phone, no credentials reproduced):
+
+```text
+node alfa-no-browser.mjs gib-cookies.txt
+GIB challenge solved (no browser automation)
+  gsscw-alfabank-retail: ... (len=300)   fgsscw-alfabank-retail: ... (len=40)
+  cfidsweb-alfabank / cfidsw-alfabank-retail: ... (len=164)
+  browserId: <uuid> (len=36)             alfa-csrf: <32 hex>
+
+python3 verify-auto.py gib-cookies.txt
+Loaded cookies: ['alfa-csrf', 'browserId', 'cfidsw-alfabank-retail',
+                 'cfidsweb-alfabank', 'fgsscw-alfabank-retail', 'gsscw-alfabank-retail']
+GET  login page                         -> HTTP 200, x-gib-pass=true, html=True
+POST /api/oid/phoneRegistrationCustomer -> HTTP 403, x-gib-pass=true
+```
+
+**Interactive HAR capture** (for comparing against a real browser): `nix-shell -p mitmproxy` on `127.0.0.1:8080` with `--set hardump=<file> --set ssl_verify_upstream_trusted_ca=/tmp/opencode/combined-ca.pem`, and nixpkgs Chromium 159 (`--ignore-certificate-errors --proxy-server=http://127.0.0.1:8080`) or Firefox 162 with the mitmproxy CA imported into a dedicated NSS profile. The combined CA bundle is required because `mobile.auth.alfabank.ru` chains to the Russian government root CA, which is absent from the default certifi store.
 
 ## 5. Endpoint catalog
 
@@ -33226,4 +33294,6 @@ Not Retrofit: `@qvf` (enabled-by-default flag), `@egf` (serializer on/off), `@f2
 - Some endpoints are generic SDUI/BDUI proxy calls where the real path is a runtime parameter (`@Url`) - they are marked *(dynamic URL)*.
 - All information here targets interoperability and analysis; authentication tokens, signing keys and device secrets are described by their role only, not reproduced.
 - Section 4.4 documents the passport web SPA, which is not part of the APK - it was recovered from public web assets (OIDC metadata, JS bundle and source map) and can change independently of the app.
+- The Group-IB FACCT anti-bot protocol, `FHP-AK.js`, and the `client_id`/`acr_values` rules in section 4.4 are server-side and change independently of this APK build; the Node VM shim in `test/alfa/` follows the current (Dec 2026) script version and may need re-derivation when `FHP-AK.js` is updated. GIB cookies are short-lived/rotating and should be regenerated per login attempt.
+- `browserId` is a server-issued 24-hex browser identifier from `/api/oid/finishCustomerRegistration`; `alfa-csrf` is not issued by the server in this flow. Neither is a credential and no token, password, SMS code or full cookie value from the HAR is reproduced in this document.
 
